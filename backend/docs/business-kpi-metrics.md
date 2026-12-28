@@ -1,6 +1,8 @@
 # Business KPI Metrics Catalog
 
 > Addresses issue #232 — product funnel analytics instrumentation.
+> Addresses issue #749 — cooperative-level activity dashboard.
+> Addresses issue #750 — farmer payout time distribution report.
 
 ## Overview
 
@@ -112,6 +114,150 @@ anomaly (i.e., the rolling dispute rate exceeds a threshold). This is the
 *detection event* counter — the actual rate calculation lives in a Prometheus
 recording rule above. Pair with an Alertmanager rule to page on consecutive
 detections.
+
+---
+
+## Cooperative-Level Activity Dashboard
+
+> Addresses issue #749 — cooperative-level activity dashboard.
+
+### Intended users
+
+- **Cooperative administrators** — monitor trade completion, settlement
+  outcomes, and pilot progress for their cooperative.
+- **Operations / support staff** — spot stalled trades and dispute spikes
+  early.
+- **Programme leads** — track pilot progress against measurable outcomes.
+
+### Inputs
+
+All inputs come from the existing low-cardinality metrics above. No new
+per-entity labels are introduced; cooperative scoping is applied at query time
+via the cooperative identifier already present in structured logs and the
+`cooperative_id` dimension exposed by the metrics pipeline. Never add
+`tradeId`, `buyerAddress`, or any personal identifier as a label.
+
+| Input metric | Purpose |
+|---|---|
+| `amana_trades_total{event}` | Trade lifecycle counts (created, funded, delivered, released, disputed, expired) |
+| `amana_trade_time_to_fund_ms` | Funding latency |
+| `amana_trade_time_to_release_ms{outcome}` | Settlement speed by outcome |
+| `amana_trade_gmv_usdc_cents{outcome}` | Trade volume in USDC cents |
+| `amana_dispute_rate_anomalies_total{outcome}` | Dispute detection events |
+
+### Measurable outcomes
+
+- **Trade completion rate**: `released / created` over the reporting window.
+- **Settlement outcome split**: `released` vs `refunded` counts and GMV.
+- **Dispute rate**: `disputed / funded` (see recording rule above).
+- **Pilot progress**: cumulative `released` count and GMV per cooperative.
+- **Funding latency**: p95 of `amana_trade_time_to_fund_ms`.
+
+### Example queries
+
+```promql
+# Trade completion rate for a cooperative over 24h
+sum(increase(amana_trades_total{event="released",cooperative_id="<coop>"}[24h]))
+/
+sum(increase(amana_trades_total{event="created",cooperative_id="<coop>"}[24h]))
+
+# Settlement outcome split (counts)
+sum by (outcome) (increase(amana_trade_time_to_release_ms_count{cooperative_id="<coop>"}[24h]))
+
+# Released GMV in USD
+sum(increase(amana_trade_gmv_usdc_cents_sum{outcome="released",cooperative_id="<coop>"}[24h])) / 100
+```
+
+### Privacy and authorization
+
+- Dashboard access is restricted to authenticated cooperative administrators
+  and operations staff; authorization is enforced by the existing role checks.
+- Only aggregate, low-cardinality metrics are exposed — no buyer/seller
+  addresses, trade IDs, or personal data appear in labels or panels.
+- Entity-level detail remains in structured logs with existing access controls.
+
+### Validation scenarios
+
+- **Successful trade**: `created → funded → delivered → released` increments
+  the expected counters and GMV.
+- **Expired trade**: `created → expired` increments `expired` and refund
+  outcome without inflating released GMV.
+- **Disputed trade**: `funded → disputed` raises the dispute rate and anomaly
+  counter.
+- **Regression**: cooperative scoping does not alter global metric values.
+
+---
+
+## Farmer Payout Time Distribution Report
+
+> Addresses issue #750 — farmer payout time distribution report.
+
+### Intended users
+
+- **Cooperative administrators** — understand how long farmers wait between
+  delivery confirmation and receiving settlement, and whether payouts are
+  timely.
+- **Operations / support staff** — identify slow or stalled payouts to
+  intervene before they become disputes.
+- **Programme leads** — report payout timeliness as a pilot outcome.
+
+### Inputs
+
+Reuses the existing settlement histogram — no new metric or label is
+introduced. The report is derived from `amana_trade_time_to_release_ms`
+filtered to the `released` outcome (funds released to the farmer/seller),
+scoped by `cooperative_id` at query time. Payout time is measured from
+`FUNDED` to `released`, consistent with the settlement terminology used
+throughout this catalog.
+
+| Input metric | Purpose |
+|---|---|
+| `amana_trade_time_to_release_ms{outcome="released"}` | Distribution of farmer payout latency |
+| `amana_trades_total{event="released"}` | Payout count for the reporting window |
+| `amana_trade_gmv_usdc_cents{outcome="released"}` | Payout volume in USDC cents |
+
+### Measurable outcome
+
+- **Payout time distribution**: p50 / p90 / p95 of
+  `amana_trade_time_to_release_ms{outcome="released"}` per cooperative.
+- **Timeliness rate**: share of released payouts completing within the
+  suggested SLO (p95 < 24 hours).
+- **Payout volume**: released count and GMV alongside the distribution so
+  latency is read in context.
+
+### Example queries
+
+```promql
+# Payout time percentiles for a cooperative over 24h
+histogram_quantile(0.50, sum by (le) (rate(amana_trade_time_to_release_ms_bucket{outcome="released",cooperative_id="<coop>"}[24h])))
+histogram_quantile(0.95, sum by (le) (rate(amana_trade_time_to_release_ms_bucket{outcome="released",cooperative_id="<coop>"}[24h])))
+
+# Share of payouts released within 24h (86_400_000 ms)
+sum(rate(amana_trade_time_to_release_ms_bucket{outcome="released",cooperative_id="<coop>",le="86400000"}[24h]))
+/
+sum(rate(amana_trade_time_to_release_ms_count{outcome="released",cooperative_id="<coop>"}[24h]))
+```
+
+### Privacy and authorization
+
+- Access is restricted to authenticated cooperative administrators and
+  operations staff via the existing role checks.
+- Only aggregate histogram buckets are exposed — no farmer identity, wallet
+  address, trade ID, or personal data appears in labels or panels.
+- Per-farmer payout detail remains in structured logs under existing access
+  controls.
+
+### Validation scenarios
+
+- **Successful payout**: `funded → delivered → released` records a sample in
+  `amana_trade_time_to_release_ms{outcome="released"}` and increments the
+  released count and GMV.
+- **Refunded trade**: `outcome="refunded"` samples are excluded from the
+  farmer payout distribution and do not inflate payout timeliness.
+- **Disputed trade**: `funded → disputed` does not record a released payout
+  sample until settlement resolves.
+- **Regression**: filtering to `outcome="released"` leaves the combined
+  settlement histogram and global metric values unchanged.
 
 ---
 
